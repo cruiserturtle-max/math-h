@@ -203,6 +203,21 @@ export default class RFB extends EventTargetMixin {
         this._gestureLastMagnitudeX = 0;
         this._gestureLastMagnitudeY = 0;
 
+        // Trackpad (relative pointer) mode state
+        this._trackpadPos = null;        // Virtual cursor, element coordinates
+        this._trackpadLastClient = null; // Last touch position, for delta calc
+        this._trackpadDragButton = 0;    // Button held during a drag gesture
+        this._trackpadLastTapTime = null; // For "tap-and-a-half" drag detection
+        // Local magnification (RDP-style), applied as a CSS transform on the
+        // canvas so it stays smooth and the remote is untouched.
+        this._trackpadZoom = 1.0;        // 1.0 = fit (no magnification)
+        this._trackpadPanX = 0;          // CSS-px translation of the canvas
+        this._trackpadPanY = 0;
+        this._trackpadMultitouch = false; // Two fingers down (pan/zoom in progress)
+        this._trackpadPinch = null;      // {cx, cy, dist} of the last two-finger sample
+        this._trackpadScrollAccumX = 0;  // Accumulated two-finger scroll (at fit)
+        this._trackpadScrollAccumY = 0;
+
         // Bound event handlers
         this._eventHandlers = {
             focusCanvas: this._focusCanvas.bind(this),
@@ -210,6 +225,9 @@ export default class RFB extends EventTargetMixin {
             handleMouse: this._handleMouse.bind(this),
             handleWheel: this._handleWheel.bind(this),
             handleGesture: this._handleGesture.bind(this),
+            handleTrackpadTouchStart: this._handleTrackpadTouchStart.bind(this),
+            handleTrackpadTouchMove: this._handleTrackpadTouchMove.bind(this),
+            handleTrackpadTouchEnd: this._handleTrackpadTouchEnd.bind(this),
             handleRSAAESCredentialsRequired: this._handleRSAAESCredentialsRequired.bind(this),
             handleRSAAESServerVerification: this._handleRSAAESServerVerification.bind(this),
         };
@@ -298,6 +316,15 @@ export default class RFB extends EventTargetMixin {
         this.dragViewport = false;
         this.focusOnClick = true;
 
+        // Trackpad mode: treat touch input as a relative trackpad rather than
+        // an absolute touchscreen. One finger moves a virtual cursor, a tap
+        // is a left click, two-finger tap a right click, two-finger drag
+        // scrolls, and a tap immediately followed by a drag ("tap-and-a-half")
+        // drags with the left button held. trackpadSensitivity scales the
+        // cursor speed relative to finger movement.
+        this._trackpadMode = false;
+        this.trackpadSensitivity = 1.5;
+
         this._viewOnly = false;
         this._clipViewport = false;
         this._clippingViewport = false;
@@ -375,6 +402,23 @@ export default class RFB extends EventTargetMixin {
     set showDotCursor(show) {
         this._showDotCursor = show;
         this._refreshCursor();
+    }
+
+    get trackpadMode() { return this._trackpadMode; }
+    set trackpadMode(enable) {
+        this._trackpadMode = enable;
+        // In trackpad mode the finger isn't on the cursor, so make sure a
+        // cursor is always visible (falls back to the dot when the server
+        // has no visible cursor) and reset the virtual cursor position.
+        this._trackpadPos = null;
+        // Reset any local magnification when toggling.
+        this._trackpadResetZoom();
+        this._refreshCursor();
+        // Give the virtual cursor an immediate, visible starting point.
+        if (enable && this._rfbConnectionState === 'connected') {
+            this._trackpadEnsurePos();
+            this._trackpadUpdateCursor();
+        }
     }
 
     get background() { return this._screen.style.background; }
@@ -581,6 +625,20 @@ export default class RFB extends EventTargetMixin {
 
         this._gestures.attach(this._canvas);
 
+        // Raw two-finger touch handling for trackpad-mode pan/zoom. These run
+        // alongside the gesture handler; while two fingers are down we drive
+        // pan+zoom directly and ignore the gesture handler's output.
+        this._canvas.addEventListener('touchstart',
+                                      this._eventHandlers.handleTrackpadTouchStart,
+                                      { passive: false });
+        this._canvas.addEventListener('touchmove',
+                                      this._eventHandlers.handleTrackpadTouchMove,
+                                      { passive: false });
+        this._canvas.addEventListener('touchend',
+                                      this._eventHandlers.handleTrackpadTouchEnd);
+        this._canvas.addEventListener('touchcancel',
+                                      this._eventHandlers.handleTrackpadTouchEnd);
+
         this._cursor.attach(this._canvas);
         this._refreshCursor();
 
@@ -629,6 +687,10 @@ export default class RFB extends EventTargetMixin {
         this._resizeObserver.disconnect();
         this._keyboard.ungrab();
         this._gestures.detach();
+        this._canvas.removeEventListener('touchstart', this._eventHandlers.handleTrackpadTouchStart);
+        this._canvas.removeEventListener('touchmove', this._eventHandlers.handleTrackpadTouchMove);
+        this._canvas.removeEventListener('touchend', this._eventHandlers.handleTrackpadTouchEnd);
+        this._canvas.removeEventListener('touchcancel', this._eventHandlers.handleTrackpadTouchEnd);
         this._sock.close();
         try {
             this._target.removeChild(this._screen);
@@ -788,6 +850,183 @@ export default class RFB extends EventTargetMixin {
             this._display.autoscale(size.w, size.h);
         }
         this._fixScrollbars();
+    }
+
+    // ===== TRACKPAD LOCAL ZOOM/PAN (RDP-style) =====
+    //
+    // Magnification is a purely local CSS transform on the canvas, so it is
+    // smooth (GPU-composited, no framebuffer re-render) and never touches the
+    // remote. Pointer coordinates are unaffected because the transform is
+    // visual only: the canvas keeps its layout size, so the virtual cursor
+    // (in canvas CSS pixels) still maps to the framebuffer via absX/absY.
+
+    _trackpadResetZoom() {
+        this._trackpadZoom = 1.0;
+        this._trackpadPanX = 0;
+        this._trackpadPanY = 0;
+        this._trackpadApplyTransform();
+    }
+
+    _trackpadClampPan() {
+        const cw = this._canvas.clientWidth;
+        const ch = this._canvas.clientHeight;
+        const z = this._trackpadZoom;
+        if (z <= 1.0) {
+            this._trackpadPanX = 0;
+            this._trackpadPanY = 0;
+            return;
+        }
+        // Keep the magnified content covering the canvas footprint (no gaps).
+        this._trackpadPanX = Math.min(0, Math.max(cw * (1 - z), this._trackpadPanX));
+        this._trackpadPanY = Math.min(0, Math.max(ch * (1 - z), this._trackpadPanY));
+    }
+
+    _trackpadApplyTransform() {
+        if (this._trackpadZoom <= 1.0) {
+            this._canvas.style.transform = '';
+            this._canvas.style.transformOrigin = '';
+        } else {
+            this._canvas.style.transformOrigin = '0 0';
+            this._canvas.style.transform =
+                `translate(${this._trackpadPanX}px, ${this._trackpadPanY}px) ` +
+                `scale(${this._trackpadZoom})`;
+        }
+        this._trackpadUpdateCursor();
+    }
+
+    // Zoom by `factor` while keeping the framebuffer point under the focal
+    // client coordinate (fcx, fcy) fixed on screen.
+    _trackpadZoomAt(factor, fcx, fcy) {
+        const newZoom = Math.max(1.0, Math.min(5.0, this._trackpadZoom * factor));
+        const rect = this._canvas.getBoundingClientRect();
+        const cur = rect.width / (this._canvas.clientWidth || rect.width);
+        // The canvas's untransformed top-left in client coordinates.
+        const baseLeft = rect.left - this._trackpadPanX;
+        const baseTop = rect.top - this._trackpadPanY;
+        // Canvas-local coordinate currently under the focal point.
+        const lx = (fcx - rect.left) / cur;
+        const ly = (fcy - rect.top) / cur;
+        this._trackpadZoom = newZoom;
+        // Solve panX so that baseLeft + panX + lx*newZoom === fcx.
+        this._trackpadPanX = fcx - lx * newZoom - baseLeft;
+        this._trackpadPanY = fcy - ly * newZoom - baseTop;
+        this._trackpadClampPan();
+        this._trackpadApplyTransform();
+    }
+
+    _trackpadPinchInfo(ev) {
+        const t0 = ev.touches[0];
+        const t1 = ev.touches[1];
+        return {
+            cx: (t0.clientX + t1.clientX) / 2,
+            cy: (t0.clientY + t1.clientY) / 2,
+            dist: Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY),
+        };
+    }
+
+    // Emit one mouse-wheel step (button down + up) at the virtual cursor.
+    _trackpadWheelStep(button) {
+        const x = this._trackpadPos ? this._trackpadPos.x : 0;
+        const y = this._trackpadPos ? this._trackpadPos.y : 0;
+        this._handleMouseButton(x, y, button);
+        this._handleMouseButton(x, y, 0x0);
+    }
+
+    // At fit (zoom == 1) a two-finger drag scrolls the remote (mouse wheel).
+    _trackpadScrollBy(dx, dy) {
+        const step = 24; // client px per wheel notch
+        this._trackpadScrollAccumX += dx;
+        this._trackpadScrollAccumY += dy;
+        // Fingers down (dy > 0) scrolls the content up (wheel up), like a
+        // touchscreen; left/right on the X axis.
+        while (this._trackpadScrollAccumY >= step) {
+            this._trackpadWheelStep(1 << 3); this._trackpadScrollAccumY -= step;
+        }
+        while (this._trackpadScrollAccumY <= -step) {
+            this._trackpadWheelStep(1 << 4); this._trackpadScrollAccumY += step;
+        }
+        while (this._trackpadScrollAccumX >= step) {
+            this._trackpadWheelStep(1 << 5); this._trackpadScrollAccumX -= step;
+        }
+        while (this._trackpadScrollAccumX <= -step) {
+            this._trackpadWheelStep(1 << 6); this._trackpadScrollAccumX += step;
+        }
+    }
+
+    _handleTrackpadTouchStart(ev) {
+        if (!this._trackpadMode) { return; }
+        if (ev.touches.length >= 2) {
+            this._trackpadMultitouch = true;
+            this._trackpadPinch = this._trackpadPinchInfo(ev);
+            this._trackpadScrollAccumX = 0;
+            this._trackpadScrollAccumY = 0;
+        } else if (ev.touches.length === 1) {
+            // Track the finger so we can move the cursor live, from the very
+            // first pixel, without waiting for the drag-recognition threshold.
+            const t = ev.touches[0];
+            this._trackpadLastClient = { x: t.clientX, y: t.clientY };
+        }
+    }
+
+    _handleTrackpadTouchMove(ev) {
+        if (!this._trackpadMode) { return; }
+
+        if (ev.touches.length >= 2) {
+            if (this._trackpadPinch === null) { return; }
+            ev.preventDefault();
+            ev.stopPropagation();
+            const cur = this._trackpadPinchInfo(ev);
+            const prev = this._trackpadPinch;
+            const dcx = cur.cx - prev.cx;
+            const dcy = cur.cy - prev.cy;
+            // Zoom toward the midpoint between the fingers (no-op if unchanged).
+            if (prev.dist > 0 && cur.dist > 0 && cur.dist !== prev.dist) {
+                this._trackpadZoomAt(cur.dist / prev.dist, cur.cx, cur.cy);
+            }
+            if (this._trackpadZoom > 1.0) {
+                // Magnified: the midpoint movement pans the view.
+                this._trackpadPanX += dcx;
+                this._trackpadPanY += dcy;
+                this._trackpadClampPan();
+                this._trackpadApplyTransform();
+            } else {
+                // At fit: the midpoint movement scrolls the remote.
+                this._trackpadScrollBy(dcx, dcy);
+            }
+            this._trackpadPinch = cur;
+            return;
+        }
+
+        // One finger: move the virtual cursor live (relative), so there is no
+        // dead zone before noVNC's gesture handler recognises a drag. Clicks
+        // (tap / two-finger tap / tap-and-a-half) still come from the gesture
+        // handler; it just no longer drives cursor position in trackpad mode.
+        if (this._trackpadMultitouch || this._trackpadLastClient === null) {
+            return;
+        }
+        const t = ev.touches[0];
+        const dx = t.clientX - this._trackpadLastClient.x;
+        const dy = t.clientY - this._trackpadLastClient.y;
+        this._trackpadLastClient = { x: t.clientX, y: t.clientY };
+        this._trackpadEnsurePos();
+        this._trackpadMoveBy(dx, dy);
+        this._trackpadUpdateCursor();
+        this._handleMouseMove(this._trackpadPos.x, this._trackpadPos.y);
+        ev.preventDefault();
+    }
+
+    _handleTrackpadTouchEnd(ev) {
+        if (ev.touches.length === 0) {
+            // All fingers up: end any interaction.
+            this._trackpadMultitouch = false;
+            this._trackpadPinch = null;
+            this._trackpadLastClient = null;
+        } else if (ev.touches.length < 2) {
+            // One finger left: stop pan/zoom but keep ignoring single-finger
+            // gestures until everything is lifted, so the leftover finger
+            // doesn't suddenly fling the cursor.
+            this._trackpadPinch = null;
+        }
     }
 
     // Requests a change of remote desktop size. This message is an extension
@@ -1323,8 +1562,175 @@ export default class RFB extends EventTargetMixin {
         this._handleMouseButton(pos.x, pos.y, 0x0);
     }
 
+    // Emit mouse wheel button presses for a two-finger drag gesture, based on
+    // the accumulated drag magnitude relative to the last emitted step.
+    _gestureTwoDragScroll(x, y, magnitudeX, magnitudeY) {
+        while ((magnitudeY - this._gestureLastMagnitudeY) > GESTURE_SCRLSENS) {
+            this._handleMouseButton(x, y, 0x8);
+            this._handleMouseButton(x, y, 0x0);
+            this._gestureLastMagnitudeY += GESTURE_SCRLSENS;
+        }
+        while ((magnitudeY - this._gestureLastMagnitudeY) < -GESTURE_SCRLSENS) {
+            this._handleMouseButton(x, y, 0x10);
+            this._handleMouseButton(x, y, 0x0);
+            this._gestureLastMagnitudeY -= GESTURE_SCRLSENS;
+        }
+        while ((magnitudeX - this._gestureLastMagnitudeX) > GESTURE_SCRLSENS) {
+            this._handleMouseButton(x, y, 0x20);
+            this._handleMouseButton(x, y, 0x0);
+            this._gestureLastMagnitudeX += GESTURE_SCRLSENS;
+        }
+        while ((magnitudeX - this._gestureLastMagnitudeX) < -GESTURE_SCRLSENS) {
+            this._handleMouseButton(x, y, 0x40);
+            this._handleMouseButton(x, y, 0x0);
+            this._gestureLastMagnitudeX -= GESTURE_SCRLSENS;
+        }
+    }
+
+    // Emit Ctrl+wheel button presses for a pinch gesture (zoom).
+    _gesturePinchZoom(x, y, magnitudeX, magnitudeY) {
+        let magnitude = Math.hypot(magnitudeX, magnitudeY);
+        if (Math.abs(magnitude - this._gestureLastMagnitudeX) > GESTURE_ZOOMSENS) {
+            this._handleKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
+            while ((magnitude - this._gestureLastMagnitudeX) > GESTURE_ZOOMSENS) {
+                this._handleMouseButton(x, y, 0x8);
+                this._handleMouseButton(x, y, 0x0);
+                this._gestureLastMagnitudeX += GESTURE_ZOOMSENS;
+            }
+            while ((magnitude - this._gestureLastMagnitudeX) < -GESTURE_ZOOMSENS) {
+                this._handleMouseButton(x, y, 0x10);
+                this._handleMouseButton(x, y, 0x0);
+                this._gestureLastMagnitudeX -= GESTURE_ZOOMSENS;
+            }
+        }
+        this._handleKeyEvent(KeyTable.XK_Control_L, "ControlLeft", false);
+    }
+
+    // Make sure the virtual cursor has a position. Initialise it to the centre
+    // of the canvas (in untransformed CSS pixels) the first time it is needed.
+    _trackpadEnsurePos() {
+        if (this._trackpadPos !== null) {
+            return;
+        }
+        this._trackpadPos = { x: this._canvas.clientWidth / 2,
+                              y: this._canvas.clientHeight / 2 };
+    }
+
+    // Move the virtual cursor by a touch delta. The position is kept in
+    // untransformed canvas CSS pixels; dividing by the zoom keeps the cursor
+    // moving 1:1 with the finger on screen even while magnified.
+    _trackpadMoveBy(deltaX, deltaY) {
+        const z = this._trackpadZoom || 1.0;
+        const gain = this.trackpadSensitivity / z;
+        let x = this._trackpadPos.x + deltaX * gain;
+        let y = this._trackpadPos.y + deltaY * gain;
+        x = Math.max(0, Math.min(this._canvas.clientWidth - 1, x));
+        y = Math.max(0, Math.min(this._canvas.clientHeight - 1, y));
+        this._trackpadPos = { x: x, y: y };
+    }
+
+    // Position the local cursor indicator at the virtual cursor. The canvas's
+    // bounding rect already reflects any zoom/pan transform, so map the
+    // (untransformed) virtual position through the rect's effective scale.
+    _trackpadUpdateCursor() {
+        if (this._trackpadPos === null) {
+            return;
+        }
+        const rect = this._canvas.getBoundingClientRect();
+        const sx = rect.width / (this._canvas.clientWidth || rect.width || 1);
+        const sy = rect.height / (this._canvas.clientHeight || rect.height || 1);
+        this._cursor.move(rect.left + this._trackpadPos.x * sx,
+                          rect.top + this._trackpadPos.y * sy);
+    }
+
+    // Emit a click of the given button at the virtual cursor position.
+    _trackpadClick(bmask) {
+        this._trackpadEnsurePos();
+        this._trackpadUpdateCursor();
+        this._handleMouseMove(this._trackpadPos.x, this._trackpadPos.y);
+        this._handleMouseButton(this._trackpadPos.x, this._trackpadPos.y, bmask);
+        this._handleMouseButton(this._trackpadPos.x, this._trackpadPos.y, 0x0);
+    }
+
+    // Trackpad mode: touch input drives a relative virtual cursor instead of
+    // mapping directly to absolute framebuffer coordinates.
+    _handleTrackpadGesture(ev) {
+        // Two-finger gestures are handled directly from raw touch events
+        // (pan + zoom together), so ignore the gesture handler's two-finger
+        // output while a multitouch interaction is in progress.
+        if (this._trackpadMultitouch) {
+            return;
+        }
+
+        this._trackpadEnsurePos();
+        const pos = this._trackpadPos;
+
+        switch (ev.type) {
+            case 'gesturestart':
+                switch (ev.detail.type) {
+                    case 'onetap':
+                        this._trackpadClick(0x1);
+                        this._trackpadLastTapTime = Date.now();
+                        break;
+                    case 'twotap':
+                        this._trackpadClick(0x4);
+                        break;
+                    case 'threetap':
+                        this._trackpadClick(0x2);
+                        break;
+                    case 'drag':
+                    case 'longpress':
+                        // Cursor movement is driven live from raw touch events;
+                        // the gesture handler only manages the button here. A
+                        // long press, or a drag started right after a tap
+                        // ("tap-and-a-half"), holds the left button down so the
+                        // movement becomes a drag. A plain drag just moves.
+                        if (ev.detail.type === 'longpress' ||
+                            (this._trackpadLastTapTime !== null &&
+                             (Date.now() - this._trackpadLastTapTime) < DOUBLE_TAP_TIMEOUT)) {
+                            this._trackpadDragButton = 0x1;
+                        } else {
+                            this._trackpadDragButton = 0x0;
+                        }
+                        this._trackpadLastTapTime = null;
+                        if (this._trackpadDragButton) {
+                            this._handleMouseButton(pos.x, pos.y,
+                                                    this._trackpadDragButton);
+                        }
+                        break;
+                    case 'twodrag':
+                    case 'pinch':
+                        // Handled via raw touch events (see _handleTrackpadTouch*).
+                        break;
+                }
+                break;
+
+            case 'gesturemove':
+                // Cursor movement comes from raw touch events, not gestures.
+                break;
+
+            case 'gestureend':
+                switch (ev.detail.type) {
+                    case 'drag':
+                    case 'longpress':
+                        if (this._trackpadDragButton) {
+                            this._handleMouseButton(this._trackpadPos.x,
+                                                    this._trackpadPos.y, 0x0);
+                            this._trackpadDragButton = 0;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                break;
+        }
+    }
+
     _handleGesture(ev) {
-        let magnitude;
+        if (this.trackpadMode) {
+            this._handleTrackpadGesture(ev);
+            return;
+        }
 
         let pos = clientToElement(ev.detail.clientX, ev.detail.clientY,
                                   this._canvas);
@@ -1404,47 +1810,18 @@ export default class RFB extends EventTargetMixin {
                         // We don't know if the mouse was moved so we need to move it
                         // every update.
                         this._fakeMouseMove(ev, pos.x, pos.y);
-                        while ((ev.detail.magnitudeY - this._gestureLastMagnitudeY) > GESTURE_SCRLSENS) {
-                            this._handleMouseButton(pos.x, pos.y, 0x8);
-                            this._handleMouseButton(pos.x, pos.y, 0x0);
-                            this._gestureLastMagnitudeY += GESTURE_SCRLSENS;
-                        }
-                        while ((ev.detail.magnitudeY - this._gestureLastMagnitudeY) < -GESTURE_SCRLSENS) {
-                            this._handleMouseButton(pos.x, pos.y, 0x10);
-                            this._handleMouseButton(pos.x, pos.y, 0x0);
-                            this._gestureLastMagnitudeY -= GESTURE_SCRLSENS;
-                        }
-                        while ((ev.detail.magnitudeX - this._gestureLastMagnitudeX) > GESTURE_SCRLSENS) {
-                            this._handleMouseButton(pos.x, pos.y, 0x20);
-                            this._handleMouseButton(pos.x, pos.y, 0x0);
-                            this._gestureLastMagnitudeX += GESTURE_SCRLSENS;
-                        }
-                        while ((ev.detail.magnitudeX - this._gestureLastMagnitudeX) < -GESTURE_SCRLSENS) {
-                            this._handleMouseButton(pos.x, pos.y, 0x40);
-                            this._handleMouseButton(pos.x, pos.y, 0x0);
-                            this._gestureLastMagnitudeX -= GESTURE_SCRLSENS;
-                        }
+                        this._gestureTwoDragScroll(pos.x, pos.y,
+                                                   ev.detail.magnitudeX,
+                                                   ev.detail.magnitudeY);
                         break;
                     case 'pinch':
                         // Always scroll in the same position.
                         // We don't know if the mouse was moved so we need to move it
                         // every update.
                         this._fakeMouseMove(ev, pos.x, pos.y);
-                        magnitude = Math.hypot(ev.detail.magnitudeX, ev.detail.magnitudeY);
-                        if (Math.abs(magnitude - this._gestureLastMagnitudeX) > GESTURE_ZOOMSENS) {
-                            this._handleKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
-                            while ((magnitude - this._gestureLastMagnitudeX) > GESTURE_ZOOMSENS) {
-                                this._handleMouseButton(pos.x, pos.y, 0x8);
-                                this._handleMouseButton(pos.x, pos.y, 0x0);
-                                this._gestureLastMagnitudeX += GESTURE_ZOOMSENS;
-                            }
-                            while ((magnitude -  this._gestureLastMagnitudeX) < -GESTURE_ZOOMSENS) {
-                                this._handleMouseButton(pos.x, pos.y, 0x10);
-                                this._handleMouseButton(pos.x, pos.y, 0x0);
-                                this._gestureLastMagnitudeX -= GESTURE_ZOOMSENS;
-                            }
-                        }
-                        this._handleKeyEvent(KeyTable.XK_Control_L, "ControlLeft", false);
+                        this._gesturePinchZoom(pos.x, pos.y,
+                                               ev.detail.magnitudeX,
+                                               ev.detail.magnitudeY);
                         break;
                 }
                 break;
@@ -3047,7 +3424,7 @@ export default class RFB extends EventTargetMixin {
 
     _shouldShowDotCursor() {
         // Called when this._cursorImage is updated
-        if (!this._showDotCursor) {
+        if (!this._showDotCursor && !this._trackpadMode) {
             // User does not want to see the dot, so...
             return false;
         }
